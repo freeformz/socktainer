@@ -80,8 +80,9 @@ struct NetworkFilterOrSemanticsTests {
     func labelFilterEmptyKeyOrValue() throws {
         let a = Self.network(name: "a", id: "a", labels: ["foo": ""])
         let b = Self.network(name: "b", id: "b", labels: ["foo": "x"])
+        let apply: ([RESTNetworkSummary], String?, Logger) throws -> [RESTNetworkSummary] = ClientNetworkService.applyFilters
         func run(_ label: String) throws -> [String] {
-            try ClientNetworkService.applyFilters([a, b], filters: #"{"label":["\#(label)"]}"#, logger: logger).map(\.Name)
+            try apply([a, b], #"{"label":["\#(label)"]}"#, logger).map(\.Name)
         }
         #expect(try run("foo=") == ["a"])
         #expect(try run("=bar") == [])
