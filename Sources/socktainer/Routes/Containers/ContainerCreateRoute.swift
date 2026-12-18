@@ -9,6 +9,8 @@ import Foundation
 import Logging
 import Vapor
 
+import struct ContainerizationOCI.Image
+
 struct ContainerCreateRoute: RouteCollection {
     /// Docker Engine's message for a duplicate container name. Testcontainers only switches to reuse
     /// when the error matches `[Tt]he container name .* is already in use by .*`.
@@ -173,43 +175,37 @@ extension ContainerCreateRoute {
             // Validate the requested platform only if provided
             var requestedPlatform = try Platform(from: containerPlatform)
 
-            // Check if image exists locally; resolve an image ID to its reference
-            let imageReference: String
+            let localImage: ClientImage
             do {
-                imageReference = try await ImageIDResolver.get(body.Image, containerSystemConfig: systemConfig).reference
+                localImage = try await ImageIDResolver.get(body.Image, containerSystemConfig: systemConfig)
             } catch {
                 throw ContainerCreateRoute.imageExistenceError(error, image: body.Image)
             }
 
-            // Fetch the image; on arm64 hosts fall back to amd64 (Rosetta) when no arm64
-            // variant is available. Cases handled (see RosettaFallback.shouldRetryAsAmd64):
-            //   1. Image not cached: the pull fails with "does not support required platforms"
-            //   2. Image cached as amd64: fetch's config(for: arm64) fails with "platform linux/arm64"
-            //   3. Fetch returns the cached image anyway: config(for: arm64) is checked below
-            // containerConfiguration.rosetta is set below when requestedPlatform becomes amd64.
-            var img: ClientImage
-            do {
-                img = try await ClientImage.fetch(
-                    reference: imageReference,
-                    platform: requestedPlatform,
-                    scheme: RegistryScheme.scheme(forReference: imageReference, internalDnsDomain: systemConfig.dns.domain),
-                    containerSystemConfig: systemConfig
-                )
-                if requestedPlatform.architecture == "arm64",
-                    (try? await img.config(for: requestedPlatform)) == nil
-                {
-                    throw ContainerizationError(.unsupported, message: "platform \(requestedPlatform.description)")
+            // ClientImage.fetch looks the tag up again by annotation, which can select a backup
+            // after a retag. Use the resolved image directly, pulling only for missing content.
+            func loadImage(for platform: Platform) async throws -> (ClientImage, ContainerizationOCI.Image) {
+                do {
+                    return (localImage, try await localImage.config(for: platform))
+                } catch let error as ContainerizationError where error.isCode(.notFound) {
+                    let pulled = try await ClientImage.pull(
+                        reference: localImage.reference,
+                        platform: platform,
+                        scheme: RegistryScheme.scheme(forReference: localImage.reference, internalDnsDomain: systemConfig.dns.domain),
+                        containerSystemConfig: systemConfig
+                    )
+                    return (pulled, try await pulled.config(for: platform))
                 }
-            } catch let fetchError where RosettaFallback.shouldRetryAsAmd64(fetchError, requested: requestedPlatform) {
-                let amd64 = RosettaFallback.amd64(like: requestedPlatform)
+            }
+
+            let img: ClientImage
+            let config: ContainerizationOCI.Image
+            do {
+                (img, config) = try await loadImage(for: requestedPlatform)
+            } catch let error where RosettaFallback.shouldRetryAsAmd64(error, requested: requestedPlatform) {
                 req.logger.info("\(body.Image) has no arm64 variant — falling back to amd64 (Rosetta)")
-                img = try await ClientImage.fetch(
-                    reference: imageReference,
-                    platform: amd64,
-                    scheme: RegistryScheme.scheme(forReference: imageReference, internalDnsDomain: systemConfig.dns.domain),
-                    containerSystemConfig: systemConfig
-                )
-                requestedPlatform = amd64
+                requestedPlatform = RosettaFallback.amd64(like: requestedPlatform)
+                (img, config) = try await loadImage(for: requestedPlatform)
             }
 
             // Unpack a fetched image before use
@@ -228,7 +224,7 @@ extension ContainerCreateRoute {
             _ = try await initImage.getCreateSnapshot(
                 platform: .current)
 
-            let imageConfig = try await img.config(for: requestedPlatform).config
+            let imageConfig = config.config
             let rawImageConfig = try await ImageVolumeConfiguration.read(image: img, platform: requestedPlatform)
             let imageVolumes = rawImageConfig?.Volumes
 
@@ -324,6 +320,11 @@ extension ContainerCreateRoute {
             // Containers are always created in detached mode and can be attached to later
             // TODO: Store attach flags (AttachStdin, AttachStdout, AttachStderr) in container metadata
             // for use when container is started via /start endpoint
+            let groupAdd = ContainerCreateRoute.resolveGroupAdd(body.HostConfig?.GroupAdd)
+            if !groupAdd.unresolved.isEmpty {
+                req.logger.warning(
+                    "HostConfig.GroupAdd: group names are not supported, ignoring \(groupAdd.unresolved.joined(separator: ", ")) — use numeric GIDs")
+            }
             let processConfig = ProcessConfiguration(
                 executable: executable,
                 arguments: commandLine.dropFirst().map { String($0) },
@@ -331,6 +332,7 @@ extension ContainerCreateRoute {
                 workingDirectory: finalWorkingDirectory,
                 terminal: body.Tty ?? false,
                 user: finalUser,
+                supplementalGroups: groupAdd.gids,
                 rlimits: requestedRlimits,
             )
 
@@ -512,13 +514,22 @@ extension ContainerCreateRoute {
             if !dnsNames.isEmpty {
                 containerLabels["socktainer.dns.names"] = dnsNames.joined(separator: ",")
             }
+            // The same aliases keyed by network, so start registers each only where it was given (#579).
+            if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
+                containerLabels[NetworkScopedDNSNames.label] = networkNames
+            }
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
             // `docker run --network <name>` (HostConfig.NetworkMode) — both need
             // DNS forwarder configured as the container's nameserver so container names
             // resolve inside the VM via SocktainerDNSServer.
-            let endpointsKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
+            // Prefer the network that carries the Compose service name, so the sidecar sits on
+            // the project's own network rather than one shared with other projects (#579).
+            let endpointsKeys = NetworkScopedDNSNames.sidecarCandidates(
+                endpointsConfig: body.NetworkingConfig?.EndpointsConfig,
+                serviceName: body.Labels?["com.docker.compose.service"]
+            )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
                 networkMode: body.HostConfig?.NetworkMode
@@ -552,6 +563,8 @@ extension ContainerCreateRoute {
             ),
                 let dnsManager = req.application.storage[NetworkDNSManagerKey.self]
             {
+                // Recorded so a later start ensures this same network's sidecar.
+                containerLabels[NetworkScopedDNSNames.sidecarNetworkLabel] = sidecarNetwork
                 do {
                     let dnsIP = try await dnsManager.ensureDNSContainer(networkId: sidecarNetwork)
                     let existing = containerConfiguration.dns
@@ -818,7 +831,7 @@ extension ContainerCreateRoute {
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
-                    try await PreStartInjectionStore.shared.rememberCreateOptions(
+                    let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
                         containerId: containerConfiguration.id, autoRemove: options.autoRemove)
                     do {
                         // Generated last, inside this cleanup scope, so no earlier failure can strand it.
@@ -831,13 +844,16 @@ extension ContainerCreateRoute {
                         }
                         try await containerClient.create(configuration: containerConfiguration, options: options, kernel: kernel)
                     } catch {
-                        try? await PreStartInjectionStore.shared.clear(containerId: containerConfiguration.id)
+                        // Withdrawn, not cleared: on a name already in use, the options and
+                        // staged files under that name are the existing container's.
+                        await PreStartInjectionStore.shared.withdraw(claim)
                         ExtraHostsFile.remove(labels: containerConfiguration.labels)
                         throw error
                     }
+                    await PreStartInjectionStore.shared.confirm(claim)
                     // A container reusing a deleted one's name gets its native id, so drop
                     // that run's exit code before /wait or inspect can report it.
-                    await ContainerExitCodeStore.shared.remove(id: containerConfiguration.id)
+                    await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
                     ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
@@ -1047,6 +1063,26 @@ extension ContainerCreateRoute {
             entrypoint = []
         }
         return entrypoint + cmd
+    }
+
+    /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
+    /// groups, and group names, which would need the image's `/etc/group` to resolve and are
+    /// reported back so the caller can warn instead of silently dropping them. Exec and
+    /// healthcheck processes copy the init process configuration, so they inherit the groups.
+    static func resolveGroupAdd(_ groupAdd: [String]?) -> (gids: [UInt32], unresolved: [String]) {
+        var gids: [UInt32] = []
+        var seen: Set<UInt32> = []
+        var unresolved: [String] = []
+        for entry in groupAdd ?? [] {
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if let gid = UInt32(trimmed) {
+                if seen.insert(gid).inserted { gids.append(gid) }
+            } else {
+                unresolved.append(trimmed)
+            }
+        }
+        return (gids, unresolved)
     }
 
     /// Mirrors moby's ShmSize handling: a positive request is used verbatim; 0 or omitted

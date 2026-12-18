@@ -76,7 +76,10 @@ extension ContainerStartRoute {
 
                 guard isAlreadyRunning else {
                     req.logger.error("Failed to start container \(id): \(error)")
-                    throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
+                    if let container = preStartSnapshot {
+                        await ContainerStartRoute.handleFailedStart(container: container, error: error, client: client, req: req)
+                    }
+                    throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) was already running or bootstrapped")
                 // Started by whoever won the race — the attach path — so join its run.
@@ -351,15 +354,7 @@ extension ContainerStartRoute {
             // guard above so a stale, superseded observer can't unregister a live,
             // already-restarted container's alias.
             guard willRestart else {
-                if let dnsServer {
-                    let cached = await ContainerInfoCache.shared.get(id: nativeId)
-                    ContainerAliasCleanup.unregisterAllAliases(
-                        nativeId: nativeId,
-                        labels: cached?.labels ?? labels,
-                        cachedIP: cached?.ip,
-                        dnsServer: dnsServer
-                    )
-                }
+                await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                 return
             }
 
@@ -386,6 +381,10 @@ extension ContainerStartRoute {
             guard stillWantsRestart else {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.info("restart-policy: aborting restart for \(nativeId) — policy or stop state changed during backoff")
+                // It stays stopped after all, so its DNS goes as on any other exit (#579).
+                if await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
+                    await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+                }
                 return
             }
             // Record the attempt only once we're actually about to restart — a concurrent
@@ -402,6 +401,18 @@ extension ContainerStartRoute {
             } catch {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.warning("restart-policy: failed to restart \(nativeId) (attempt \(attempt)): \(error)")
+                // Its exit was reported above; staying stopped, it keeps no DNS aliases. A start
+                // that threw but left it running keeps them, and so does a newer lifecycle (a
+                // manual start) that took over, which may be why this start failed (#579).
+                var stopped = true
+                if let exitSnapshot {
+                    stopped = await handleFailedStart(
+                        container: exitSnapshot, error: error, client: client, logger: logger, dnsServer: dnsServer,
+                        broadcaster: broadcaster)
+                }
+                if stopped, await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
+                    await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
+                }
                 return
             }
             await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
@@ -436,6 +447,130 @@ extension ContainerStartRoute {
                 DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
             )
         }
+    }
+
+    /// What moby does after a failed start (of `/start`, `/restart` or a restart-policy
+    /// restart): record the exit code, so a waiting client returns at once, and remove an
+    /// `AutoRemove` container. Apple Container removes one only after it ran, so
+    /// `docker run --rm` would wait forever.
+    ///
+    /// `stoppedRun`: the start followed a stop of a running container (`/restart`), whose
+    /// observer no longer cleans up after it. Returns false when the container is running.
+    @discardableResult
+    static func handleFailedStart(
+        container: ContainerSnapshot,
+        error: any Error,
+        client: ClientContainerProtocol,
+        stoppedRun: Bool = false,
+        logger: Logger,
+        dnsServer: SocktainerDNSServer?,
+        broadcaster: EventBroadcaster?
+    ) async -> Bool {
+        // No exit observer was armed for a start that failed, so this path owns the mark.
+        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: container.id)
+        let recorded = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
+        let hexId = DockerContainerID.hexId(for: container)
+        let labels = LabelNormalization.restore(container.configuration.labels)
+        // Give the mark back when the container stays: its exit observers claim it later.
+        let keep = {
+            if marked { await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: container.id) }
+        }
+        // Read first, so a concurrent start that succeeds (and opens a new generation) wins.
+        let generation = await ContainerExitCodeStore.shared.currentGeneration(id: container.id)
+        // An error the "already running" check missed can leave the container running.
+        if await Self.lookup(container.id, client: client) == .running {
+            await keep()
+            return false
+        }
+        let code = await ContainerExitCodeStore.shared.recordFailedStart(
+            id: container.id, code: startFailureExitCode(error), generation: generation)
+        if let code {
+            // Survives a daemon restart, as a run's exit code does.
+            try? await RestartPolicyOverrideStore.shared.recordExit(id: hexId, code: code)
+        }
+        if stoppedRun, let dnsServer {
+            // It stays stopped, so it keeps no DNS aliases. Its `die` comes from
+            // `ExternalEventWatcher`, which sees the running container stop.
+            let cached = await ContainerInfoCache.shared.get(id: container.id)
+            ContainerAliasCleanup.unregisterAllAliases(
+                nativeId: container.id, labels: cached?.labels ?? labels, cachedIP: cached?.ip, dnsServer: dnsServer)
+        }
+        guard marked || recorded else { return true }
+        do {
+            try await client.delete(id: container.id)
+        } catch ClientContainerError.notFound {
+            // Already gone (a failed pre-start rebuild deletes it first): clean up anyway.
+            try? await PreStartInjectionStore.shared.clear(containerId: container.id)
+        } catch {
+            // The native delete may have succeeded before a later cleanup step threw.
+            if await Self.lookup(container.id, client: client) != .gone {
+                logger.warning("Failed to remove --rm container \(container.id) after its start failed: \(error)")
+                await keep()
+                return true
+            }
+        }
+        await ContainerAutoRemoveCleanup.perform(
+            hexId: hexId,
+            nativeId: container.id,
+            fallbackImage: container.configuration.image.reference,
+            fallbackLabels: labels,
+            dnsServer: dnsServer,
+            broadcaster: broadcaster
+        )
+        return true
+    }
+
+    @discardableResult
+    static func handleFailedStart(
+        container: ContainerSnapshot, error: any Error, client: ClientContainerProtocol, stoppedRun: Bool = false, req: Request
+    ) async -> Bool {
+        await handleFailedStart(
+            container: container, error: error, client: client, stoppedRun: stoppedRun, logger: req.logger,
+            dnsServer: req.application.storage[SocktainerDNSServerKey.self],
+            broadcaster: req.application.storage[EventBroadcasterKey.self])
+    }
+
+    enum Presence { case running, present, gone }
+
+    /// Whether a container is still there; a lookup that fails for another reason counts as present.
+    static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
+        do {
+            guard let snapshot = try await client.getContainer(id: id) else { return .gone }
+            return snapshot.status == .running ? .running : .present
+        } catch ClientContainerError.notFound {
+            return .gone
+        } catch {
+            return .present
+        }
+    }
+
+    /// moby's `exitUnknown`.
+    static let unknownExitCode: Int32 = 128
+
+    /// moby's exit code for a container whose start failed: 127 when the executable is
+    /// missing or a mount is not a directory, 126 when it may not be run, 128 otherwise. vmexec reports a missing
+    /// executable as "failed to find target executable".
+    static func startFailureExitCode(_ error: any Error) -> Int32 {
+        let message = String(describing: error).lowercased()
+        let missing = ["failed to find target executable", "executable file not found", "no such file or directory", "not a directory"]
+        if missing.contains(where: message.contains) { return 127 }
+        if message.contains("permission denied") { return 126 }
+        return unknownExitCode
+    }
+
+    /// The start error as the daemon reports it. The docker CLI exits 127 only when the message
+    /// says "executable file not found" or "no such file or directory", so add that wording.
+    static func startFailureReason(_ error: any Error, action: String = "start") -> String {
+        let reason = "Failed to \(action) container: \(error)"
+        let lowered = reason.lowercased()
+        if lowered.contains("not a directory") {
+            return reason
+                + ": Are you trying to mount a directory onto a file (or vice-versa)? Check if the specified host path exists and is the expected type"
+        }
+        guard startFailureExitCode(error) == 127,
+            !["executable file not found", "no such file or directory"].contains(where: lowered.contains)
+        else { return reason }
+        return reason + ": executable file not found"
     }
 
     /// Refreshes `ContainerInfoCache` (when `refreshCache` is true) and arms `observeExit`
@@ -518,44 +653,16 @@ extension ContainerStartRoute {
             // container's attachments qualify, rather than falling back to the first attachment.
             let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: snapshot)
             if !cidrs.isEmpty {
-                let addresses = cidrs.joined(separator: ", ")
-                if !snapshot.id.isEmpty {
-                    dnsServer.register(hostname: snapshot.id, ips: cidrs)
-                    logger.info("[dns] registered container name '\(snapshot.id)' → \(addresses)")
-                }
-
-                // Names stored at create time (Compose service aliases via socktainer.dns.names)
-                if let namesLabel = snapshot.configuration.labels["socktainer.dns.names"] {
-                    for name in namesLabel.split(separator: ",").map(String.init) where !name.isEmpty {
-                        dnsServer.register(hostname: name, ips: cidrs)
-                    }
-                }
-
-                // Register Docker Compose service names so that containers in the same
-                // project can resolve each other by service name (e.g. "db") or the
-                // project-qualified form (e.g. "db.myapp").
-                //
-                // The qualified form (service.project) matches Docker's own DNS behaviour
-                // and avoids collisions when multiple Compose projects run concurrently.
-                if let serviceName = snapshot.configuration.labels["com.docker.compose.service"],
-                    !serviceName.isEmpty
-                {
-                    dnsServer.register(hostname: serviceName, ips: cidrs)
-                    if let projectName = snapshot.configuration.labels["com.docker.compose.project"],
-                        !projectName.isEmpty
-                    {
-                        dnsServer.register(hostname: "\(serviceName).\(projectName)", ips: cidrs)
-                        logger.info("[dns] registered compose aliases '\(serviceName)' and '\(serviceName).\(projectName)' → \(addresses)")
-                    } else {
-                        logger.info("[dns] registered compose alias '\(serviceName)' → \(addresses)")
-                    }
-                }
+                // The container name on every network; endpoint aliases and the Compose
+                // service name only on the networks they were given for (#579); the
+                // project-qualified "service.project" on every network.
+                ContainerStartRoute.registerDNSNames(container: snapshot, dnsServer: dnsServer, logger: logger)
                 let connected = ConnectedNetworkAliases.shared.all(nativeId: snapshot.id)
                 if !connected.isEmpty, let primary = ContainerStartRoute.dnsAttachmentIP(in: snapshot) {
                     ConnectedNetworkAliases.shared.setOwner(nativeId: snapshot.id, ip: primary)
                 }
                 for name in connected {
-                    dnsServer.register(hostname: name, ips: cidrs)
+                    dnsServer.register(hostname: name, ips: cidrs, container: snapshot.id)
                 }
             }
         }
@@ -584,7 +691,8 @@ extension ContainerStartRoute {
             let dnsManager = req.application.storage[NetworkDNSManagerKey.self],
             let network = sidecarNetwork(
                 configuredNetworks: container.configuration.networks.map { $0.network },
-                roleLabel: container.configuration.labels[NetworkDNSManager.roleLabel]
+                roleLabel: container.configuration.labels[NetworkDNSManager.roleLabel],
+                recorded: container.configuration.labels[NetworkScopedDNSNames.sidecarNetworkLabel]
             )
         else { return }
         do {
@@ -594,8 +702,12 @@ extension ContainerStartRoute {
         }
     }
 
-    static func sidecarNetwork(configuredNetworks: [String], roleLabel: String?) -> String? {
+    /// The network whose DNS sidecar to ensure before start: the one recorded at create
+    /// (`NetworkScopedDNSNames.sidecarNetworkLabel`) while the container is still on it,
+    /// else the first user-defined network.
+    static func sidecarNetwork(configuredNetworks: [String], roleLabel: String?, recorded: String? = nil) -> String? {
         if roleLabel == NetworkDNSManager.dnsRole { return nil }
+        if let recorded, !NetworkScopedDNSNames.isReserved(recorded), configuredNetworks.contains(recorded) { return recorded }
         let reserved: Set<String> = ["default", "bridge", "host", "none"]
         return configuredNetworks.first { !$0.isEmpty && !reserved.contains($0) }
     }
@@ -629,19 +741,45 @@ extension ContainerStartRoute {
     static func registerDNSAliasesOnResume(container: ContainerSnapshot, dnsServer: SocktainerDNSServer, logger: Logger) {
         let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: container)
         guard !cidrs.isEmpty else { return }
-
-        dnsServer.register(hostname: container.id, ips: cidrs)
-        if let namesLabel = container.configuration.labels["socktainer.dns.names"] {
-            for name in namesLabel.split(separator: ",").map(String.init) where !name.isEmpty {
-                dnsServer.register(hostname: name, ips: cidrs)
-            }
-        }
-        if let serviceName = container.configuration.labels["com.docker.compose.service"], !serviceName.isEmpty {
-            dnsServer.register(hostname: serviceName, ips: cidrs)
-            if let projectName = container.configuration.labels["com.docker.compose.project"], !projectName.isEmpty {
-                dnsServer.register(hostname: "\(serviceName).\(projectName)", ips: cidrs)
-            }
-        }
+        registerDNSNames(container: container, dnsServer: dnsServer, logger: logger)
         logger.info("[dns] re-registered '\(container.id)' → \(cidrs.joined(separator: ", ")) on resume")
+    }
+
+    /// Unregisters a container's DNS names once it is staying stopped. Moby tears down a
+    /// container's network sandbox, and its DNS resolution, on every exit that isn't
+    /// restarted; an abandoned restart (cancelled during backoff, or a failed start) counts.
+    static func unregisterDNSAfterExit(nativeId: String, labels: [String: String], dnsServer: SocktainerDNSServer?) async {
+        guard let dnsServer else { return }
+        let cached = await ContainerInfoCache.shared.get(id: nativeId)
+        ContainerAliasCleanup.unregisterAllAliases(
+            nativeId: nativeId,
+            labels: cached?.labels ?? labels,
+            cachedIP: cached?.ip,
+            dnsServer: dnsServer
+        )
+    }
+
+    /// Every non-reserved attachment as (network, "address/prefix"), in `dnsAttachmentCIDRs` order.
+    static func dnsAttachments(in snapshot: ContainerSnapshot?) -> [(network: String, cidr: String)] {
+        (snapshot?.networks ?? [])
+            .filter { !NetworkScopedDNSNames.isReserved($0.network) }
+            .map { (network: $0.network, cidr: $0.ipv4Address.description) }
+    }
+
+    /// Registers the names `NetworkScopedDNSNames.registrations` gives for `container`, all
+    /// owned by its primary address so `unregisterIfOwned` removes them whichever networks
+    /// each name was registered on.
+    static func registerDNSNames(container: ContainerSnapshot, dnsServer: SocktainerDNSServer, logger: Logger) {
+        let attachments = dnsAttachments(in: container)
+        guard let owner = attachments.first?.cidr else { return }
+        let registrations = NetworkScopedDNSNames.registrations(
+            containerName: container.id,
+            labels: container.configuration.labels,
+            attachments: attachments
+        )
+        for registration in registrations {
+            dnsServer.register(hostname: registration.hostname, ips: registration.cidrs, owner: owner, container: container.id)
+            logger.info("[dns] registered '\(registration.hostname)' → \(registration.cidrs.joined(separator: ", "))")
+        }
     }
 }
