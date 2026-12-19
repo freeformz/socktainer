@@ -320,6 +320,11 @@ extension ContainerCreateRoute {
             // Containers are always created in detached mode and can be attached to later
             // TODO: Store attach flags (AttachStdin, AttachStdout, AttachStderr) in container metadata
             // for use when container is started via /start endpoint
+            let groupAdd = ContainerCreateRoute.resolveGroupAdd(body.HostConfig?.GroupAdd)
+            if !groupAdd.unresolved.isEmpty {
+                req.logger.warning(
+                    "HostConfig.GroupAdd: group names are not supported, ignoring \(groupAdd.unresolved.joined(separator: ", ")) — use numeric GIDs")
+            }
             let processConfig = ProcessConfiguration(
                 executable: executable,
                 arguments: commandLine.dropFirst().map { String($0) },
@@ -327,6 +332,7 @@ extension ContainerCreateRoute {
                 workingDirectory: finalWorkingDirectory,
                 terminal: body.Tty ?? false,
                 user: finalUser,
+                supplementalGroups: groupAdd.gids,
                 rlimits: requestedRlimits,
             )
 
@@ -508,13 +514,22 @@ extension ContainerCreateRoute {
             if !dnsNames.isEmpty {
                 containerLabels["socktainer.dns.names"] = dnsNames.joined(separator: ",")
             }
+            // The same aliases keyed by network, so start registers each only where it was given (#579).
+            if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
+                containerLabels[NetworkScopedDNSNames.label] = networkNames
+            }
 
             // Ensure a DNS forwarder container for any named (non-default) network.
             // This covers both Docker Compose (EndpointsConfig.Aliases) and plain
             // `docker run --network <name>` (HostConfig.NetworkMode) — both need
             // DNS forwarder configured as the container's nameserver so container names
             // resolve inside the VM via SocktainerDNSServer.
-            let endpointsKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
+            // Prefer the network that carries the Compose service name, so the sidecar sits on
+            // the project's own network rather than one shared with other projects (#579).
+            let endpointsKeys = NetworkScopedDNSNames.sidecarCandidates(
+                endpointsConfig: body.NetworkingConfig?.EndpointsConfig,
+                serviceName: body.Labels?["com.docker.compose.service"]
+            )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
                 networkMode: body.HostConfig?.NetworkMode
@@ -548,6 +563,8 @@ extension ContainerCreateRoute {
             ),
                 let dnsManager = req.application.storage[NetworkDNSManagerKey.self]
             {
+                // Recorded so a later start ensures this same network's sidecar.
+                containerLabels[NetworkScopedDNSNames.sidecarNetworkLabel] = sidecarNetwork
                 do {
                     let dnsIP = try await dnsManager.ensureDNSContainer(networkId: sidecarNetwork)
                     let existing = containerConfiguration.dns
@@ -814,7 +831,7 @@ extension ContainerCreateRoute {
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
-                    try await PreStartInjectionStore.shared.rememberCreateOptions(
+                    let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
                         containerId: containerConfiguration.id, autoRemove: options.autoRemove)
                     do {
                         // Generated last, inside this cleanup scope, so no earlier failure can strand it.
@@ -827,10 +844,13 @@ extension ContainerCreateRoute {
                         }
                         try await containerClient.create(configuration: containerConfiguration, options: options, kernel: kernel)
                     } catch {
-                        try? await PreStartInjectionStore.shared.clear(containerId: containerConfiguration.id)
+                        // Withdrawn, not cleared: on a name already in use, the options and
+                        // staged files under that name are the existing container's.
+                        await PreStartInjectionStore.shared.withdraw(claim)
                         ExtraHostsFile.remove(labels: containerConfiguration.labels)
                         throw error
                     }
+                    await PreStartInjectionStore.shared.confirm(claim)
                     // A container reusing a deleted one's name gets its native id, so drop
                     // that run's exit code before /wait or inspect can report it.
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
@@ -1043,6 +1063,26 @@ extension ContainerCreateRoute {
             entrypoint = []
         }
         return entrypoint + cmd
+    }
+
+    /// Splits `HostConfig.GroupAdd` into numeric GIDs, passed to the runtime as supplementary
+    /// groups, and group names, which would need the image's `/etc/group` to resolve and are
+    /// reported back so the caller can warn instead of silently dropping them. Exec and
+    /// healthcheck processes copy the init process configuration, so they inherit the groups.
+    static func resolveGroupAdd(_ groupAdd: [String]?) -> (gids: [UInt32], unresolved: [String]) {
+        var gids: [UInt32] = []
+        var seen: Set<UInt32> = []
+        var unresolved: [String] = []
+        for entry in groupAdd ?? [] {
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if let gid = UInt32(trimmed) {
+                if seen.insert(gid).inserted { gids.append(gid) }
+            } else {
+                unresolved.append(trimmed)
+            }
+        }
+        return (gids, unresolved)
     }
 
     /// Mirrors moby's ShmSize handling: a positive request is used verbatim; 0 or omitted
