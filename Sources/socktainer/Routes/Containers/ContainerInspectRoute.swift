@@ -11,7 +11,7 @@ struct ContainerInspectRoute: RouteCollection {
 }
 
 extension ContainerInspectRoute {
-    private static func getUserString(from user: ProcessConfiguration.User) -> String? {
+    static func getUserString(from user: ProcessConfiguration.User) -> String? {
         switch user {
         case .raw(let userString):
             return userString.isEmpty ? nil : userString
@@ -65,6 +65,25 @@ extension ContainerInspectRoute {
             },
             uniquingKeysWith: { first, _ in first }
         )
+    }
+
+    /// Maps Apple Container's `initProcess.rlimits` (e.g. `RLIMIT_NOFILE`) back to Docker's
+    /// `HostConfig.Ulimits` (e.g. `nofile`), preserving order and translating `UInt64.max`
+    /// back to Docker's `-1` sentinel for unlimited. Returns `nil` when none are set so the
+    /// field stays omitted in inspect JSON.
+    private static func hostConfigUlimits(from rlimits: [ProcessConfiguration.Rlimit]) -> [Ulimit]? {
+        guard !rlimits.isEmpty else { return nil }
+        return rlimits.map { rlimit in
+            let name =
+                rlimit.limit.hasPrefix("RLIMIT_")
+                ? String(rlimit.limit.dropFirst("RLIMIT_".count)).lowercased()
+                : rlimit.limit.lowercased()
+            return Ulimit(
+                Name: name,
+                Soft: rlimit.soft == UInt64.max ? -1 : Int(clamping: rlimit.soft),
+                Hard: rlimit.hard == UInt64.max ? -1 : Int(clamping: rlimit.hard)
+            )
+        }
     }
 
     static func handler(client: ClientContainerProtocol) -> @Sendable (Request) async throws -> RESTContainerInspect {
@@ -182,7 +201,8 @@ extension ContainerInspectRoute {
             let hostConfig = HostConfig(
                 restartPolicy: restartPolicy,
                 portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
-                autoRemove: autoRemove
+                autoRemove: autoRemove,
+                ulimits: Self.hostConfigUlimits(from: container.configuration.initProcess.rlimits)
             )
 
             // Enhanced network settings with proper port mapping
