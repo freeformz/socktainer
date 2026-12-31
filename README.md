@@ -112,7 +112,8 @@ launchd start it on demand.)
 socktainer --check-compatibility-only
 ```
 
-Exit status: `0` compatible, `1` version mismatch, `69` the service is
+Exit status: `0` compatible (the service reports the required version or a
+newer patch release of it), `1` incompatible version, `69` the service is
 unreachable or its version can't be detected. (The `--check-compatibility` /
 `--no-check-compatibility` pair only controls the check socktainer runs at
 startup before serving.)
@@ -228,6 +229,73 @@ Download from socktainer [releases](https://github.com/socktainer/socktainer/rel
 ## Usage 🚀
 
 Refer to **Quick Start** above for immediate usage examples.
+
+### Socket path
+
+The Docker API is served on `$HOME/.socktainer/container.sock` by default. To serve it
+elsewhere, pass an absolute path:
+
+```bash
+socktainer --socket-path "$HOME/.mytool/socktainer/api.sock"
+SOCKTAINER_SOCKET_PATH="$HOME/.mytool/socktainer/api.sock" socktainer
+```
+
+This moves the socket only. To run a second instance beside the one your Docker context
+points at, give it a state directory of its own too: see
+[Running a second, private instance](#running-a-second-private-instance).
+
+The flag takes precedence over `SOCKTAINER_SOCKET_PATH`. The socket is opened to all
+users (the docker.sock relay needs it), so its directory is what keeps other users out:
+a missing directory is created owner-only (`0700`), and an existing one open to group or
+other users, through its mode or an access control list, is refused rather than changed.
+Anything but a socket at the path is refused too, and so is a socket another instance or
+process serves on (an instance holds a lock beside its socket, `api.sock.lock` here).
+Give the socket a directory of its own.
+Without `--no-docker-context`, the `socktainer` Docker context is pointed at the custom
+socket.
+
+### State directory
+
+socktainer persists some state of its own: restart-policy overrides and container
+lifecycle records, files staged for containers not started yet, and the generated
+`/etc/hosts` files of containers created with `--add-host`. It keeps them in Apple
+Container's application support directory by default
+(`~/Library/Application Support/com.apple.container`). `--state-dir` (or
+`SOCKTAINER_STATE_DIR`, the flag winning) moves them to an absolute directory of your
+choosing, created owner-only (`0700`) when missing.
+
+Each instance rewrites these files whole from what it holds in memory, so two instances
+cannot share a state directory: socktainer locks it while it runs (`socktainer.lock`), and
+refuses to start when another instance holds it.
+
+### Running a second, private instance
+
+A tool can run a socktainer of its own beside the one your Docker context points at by
+giving it its own socket, state directory and DNS port:
+
+```bash
+socktainer \
+  --socket-path "$HOME/.mytool/socktainer/api.sock" \
+  --state-dir "$HOME/.mytool/socktainer/state" \
+  --dns-port 2154 \
+  --no-docker-context
+```
+
+The DNS server (`socktainer-dns` mode) is first tried on port 2054, or the one
+`--dns-port` / `SOCKTAINER_DNS_PORT` names (the flag winning), and moves up to the next
+free port when that one is taken.
+
+Only the default instance supports restart policies: one with a state directory of its own
+refuses to create containers with `--restart` (or `restart:` in a Compose file), and restarts
+none.
+
+Both instances still drive the same Apple Container service, so each one lists every
+container and image, whichever instance created it. Keep to one instance per container: only
+the instance a container was created through knows its exec instances, and the default
+instance takes a stop of its containers made through the other one for a crash, so it may
+restart them. In `socktainer-dns` mode, each named network's DNS forwarder container is named
+after the network, so two instances should not both attach containers to the same named
+network.
 
 ### Volume sync mode
 
@@ -354,11 +422,8 @@ service's environment or run `socktainer` manually.
 
 Apple Container's EXT4 volumes always contain `/lost+found`, which causes
 `initdb` to fail with "directory exists but is not empty". Socktainer
-automatically removes it when a Postgres container is created, before
-`initdb` runs.
-
-**Opt out** — set `SOCKTAINER_CLEAN_VOLUMES=false` globally, or label a
-specific volume with `socktainer.clean-volumes=false`.
+automatically removes it from an empty volume when a container is created on
+it, before `initdb` runs, unless a running container uses the volume.
 
 ### Loopback URLs in environment variables
 
@@ -498,13 +563,14 @@ Ownership rules:
 
 - `docker update` supports **restart policies only** (`--restart`). CPU and memory limits cannot change after create — Apple Container runs each container in a VM whose resources are fixed at boot. Resource-only updates return an error; a restart-policy update combined with resource flags applies the policy and returns a warning for the ignored fields. Updated policies are stored durably and, like create-time policies, are honored by startup recovery after a daemon restart.
 - `docker load` accepts tarballs from real Docker (plain, gzip or zstd compressed). Index entries whose blobs are not in the tarball are dropped on load — `docker save` on real Docker ships only the pulling platform's blobs while keeping the full multi-platform index, so only that platform is imported.
-- `docker save` works for images that were loaded from a tarball, and the `docker save | docker load` round-trip is supported. It fails with `ContentStore missing blob data` for **registry-pulled** images: Apple's Containerization pull stores the image's full multi-platform index but downloads only the local platform's blobs, and save exports the whole index ([platform limitation](https://github.com/apple/containerization)).
+- `docker save` writes only the platforms whose content is stored, as Docker does: Apple's Containerization pull stores an image's full multi-platform index but downloads only the local platform's blobs. The `docker save | docker load` round-trip is supported, but keeps one platform per image: the host's if it was saved.
 - **`docker rmi` can expose an older build.** An existing image store may contain both a legacy short name (`foo:latest`) and the full name (`docker.io/library/foo:latest`). Socktainer prefers the full name but does not rewrite existing entries. When both exist, `docker rmi foo` removes only the full name. A subsequent `docker run foo` can then use the older local image. Check `docker images` for a remaining short name.
 - `docker rename` works only for containers that have **never been started**, which covers Compose recreation (it renames its new replacement before starting it). Apple Container has no rename and names a container by its id, so socktainer recreates the container under the new name, keeping its Docker ID. A container that has run keeps a writable root filesystem that recreating would lose, so renaming it returns `409 Conflict`.
 - `docker pause` / `docker unpause` are **not supported** — there is no freezer/checkpoint equivalent for Apple Container VMs.
 - `docker network connect` / `disconnect` are accepted as **no-ops**: Virtualization.framework offers no NIC hotplug and Apple Container has no post-create attach API, so network membership is fixed at container create. Containers on user-created networks reach each other by name through socktainer's DNS, which covers the common Compose use.
 - **Static container IPs** (`--ip`, IPAM per-container config) cannot be honored: Apple Container assigns addresses from a rotating allocator with no way to request a specific one. Name-based discovery via socktainer DNS is the supported alternative; addresses stay stable for a container's lifetime.
-- Not yet implemented (endpoints answer an explicit error instead of pretending): `docker diff`, `docker search`, `docker top`, and `GET /distribution/{name}/json`.
+- `docker top` runs `ps` inside the container, so it needs `/bin/sh` there. Images without `ps` list `PID PPID CMD` read from `/proc`, and `ps_args` are ignored.
+- Not yet implemented (endpoints answer an explicit error instead of pretending): `docker diff`, `docker search`, and `GET /distribution/{name}/json`.
 
 ### Docker Compose — inter-service DNS
 

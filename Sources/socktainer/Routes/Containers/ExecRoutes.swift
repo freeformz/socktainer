@@ -26,13 +26,33 @@ actor ExecManager {
         var containerHexId: String? = nil
     }
 
+    enum ExitCodeWaitOutcome: Sendable, Equatable {
+        case exited(Int32)
+        case purged
+        case timedOut
+        case cancelled
+    }
+
+    private struct ExitCodeWaiter {
+        let token: UUID
+        let continuation: CheckedContinuation<ExitCodeWaitOutcome, Never>
+        let timer: Task<Void, Never>
+    }
+
     private var storage: [String: ExecConfig] = [:]
     private var exitCodes: [String: Int32] = [:]
     private var startedIds: Set<String> = []
+    private var exitCodeWaiters: [String: [ExitCodeWaiter]] = [:]
+    // Execs whose exit code is only `recordStall`'s provisional -1: their process
+    // has not been seen to exit, so they stay in their container's `ExecIDs`.
+    private var stalledIds: Set<String> = []
+    // Creation order, so a container's exec IDs are listed oldest first.
+    private var order: [String] = []
 
     func create(config: ExecConfig) -> String {
         let id = UUID().uuidString
         storage[id] = config
+        order.append(id)
         return id
     }
 
@@ -42,20 +62,38 @@ actor ExecManager {
 
     func remove(id: String) {
         storage.removeValue(forKey: id)
+        order.removeAll { $0 == id }
         exitCodes.removeValue(forKey: id)
         startedIds.remove(id)
+        stalledIds.remove(id)
+        resumeWaiters(for: id, outcome: .purged)
     }
 
-    // The execs recorded for one container instance.
+    // The execs recorded for one container instance, oldest first.
     func ids(forContainerHexId hexId: String) -> [String] {
-        storage.compactMap { $0.value.containerHexId == hexId ? $0.key : nil }
+        order.filter { storage[$0]?.containerHexId == hexId }
     }
 
-    // Drop every exec belonging to the removed instance. A concurrent waiter returns nil on its next poll.
+    // The instance's execs that have not exited — created or running — oldest
+    // first: what Docker reports as a container's `ExecIDs` on inspect, moby
+    // dropping an exec from its container's list as soon as it exits (the exec
+    // itself stays inspectable through GET /exec/{id}/json).
+    func unexitedIds(forContainerHexId hexId: String) -> [String] {
+        ids(forContainerHexId: hexId).filter { exitCodes[$0] == nil || stalledIds.contains($0) }
+    }
+
+    // Drop every exec belonging to the removed instance, waking any concurrent waiter immediately.
     func removeAll(forContainerHexId hexId: String) {
-        for id in ids(forContainerHexId: hexId) {
-            remove(id: id)
+        let removed = Set(ids(forContainerHexId: hexId))
+        guard !removed.isEmpty else { return }
+        for id in removed {
+            storage.removeValue(forKey: id)
+            exitCodes.removeValue(forKey: id)
+            startedIds.remove(id)
+            stalledIds.remove(id)
+            resumeWaiters(for: id, outcome: .purged)
         }
+        order.removeAll { removed.contains($0) }
     }
 
     // Marks an exec as started. Returns false if it doesn't exist or was already
@@ -78,6 +116,19 @@ actor ExecManager {
     func setExitCode(id: String, code: Int32) {
         guard storage[id] != nil else { return }
         exitCodes[id] = code
+        stalledIds.remove(id)
+        resumeWaiters(for: id, outcome: .exited(code))
+    }
+
+    // The process's exit has not been observed in time: GET /exec/{id}/json
+    // reads a provisional -1, but the exec stays in its container's `ExecIDs`
+    // until `setExitCode` records the real exit. Ignored once purged, like
+    // `setExitCode`.
+    func setStalled(id: String) {
+        guard storage[id] != nil else { return }
+        exitCodes[id] = -1
+        stalledIds.insert(id)
+        resumeWaiters(for: id, outcome: .exited(-1))
     }
 
     func exitCode(id: String) -> Int32? {
@@ -85,14 +136,71 @@ actor ExecManager {
     }
 
     // The Docker client reads the exit code with a single GET /exec/{id}/json
-    // right after the start stream closes. Wait for a code or the deadline while
-    // the exec exists. After a purge, setExitCode ignores all late writes.
-    func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000, pollNanoseconds: UInt64 = 25_000_000) async -> Int32? {
-        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
-        while storage[id] != nil && exitCodes[id] == nil && DispatchTime.now().uptimeNanoseconds < deadline {
-            try? await Task.sleep(nanoseconds: pollNanoseconds)
+    // right after the start stream closes. Wait for a code, a purge, or the
+    // deadline. After a purge, setExitCode ignores all late writes.
+    func waitForExitCode(id: String, timeoutNanoseconds: UInt64 = 12_000_000_000) async -> Int32? {
+        if case .exited(let code) = await waitForExitCodeOutcome(id: id, timeoutNanoseconds: timeoutNanoseconds) {
+            return code
         }
-        return exitCodes[id]
+        return nil
+    }
+
+    func waitForExitCodeOutcome(
+        id: String,
+        timeoutNanoseconds: UInt64 = 12_000_000_000,
+        onWaiterRegistered: (@Sendable () -> Void)? = nil
+    ) async -> ExitCodeWaitOutcome {
+        guard storage[id] != nil else { return .purged }
+        if let code = exitCodes[id] { return .exited(code) }
+        if Task.isCancelled { return .cancelled }
+        guard timeoutNanoseconds > 0 else { return .timedOut }
+
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ExitCodeWaitOutcome, Never>) in
+                guard storage[id] != nil else {
+                    continuation.resume(returning: .purged)
+                    return
+                }
+                if let code = exitCodes[id] {
+                    continuation.resume(returning: .exited(code))
+                    return
+                }
+                if Task.isCancelled {
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
+                let timer = Task.detached { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    guard !Task.isCancelled else { return }
+                    await self?.resolveWaiter(id: id, token: token, outcome: .timedOut)
+                }
+                exitCodeWaiters[id, default: []].append(ExitCodeWaiter(token: token, continuation: continuation, timer: timer))
+                onWaiterRegistered?()
+            }
+        } onCancel: {
+            Task { await self.resolveWaiter(id: id, token: token, outcome: .cancelled) }
+        }
+    }
+
+    private func resumeWaiters(for id: String, outcome: ExitCodeWaitOutcome) {
+        guard let waiters = exitCodeWaiters.removeValue(forKey: id) else { return }
+        for waiter in waiters {
+            waiter.timer.cancel()
+            waiter.continuation.resume(returning: outcome)
+        }
+    }
+
+    private func resolveWaiter(id: String, token: UUID, outcome: ExitCodeWaitOutcome) {
+        guard var waiters = exitCodeWaiters[id], let index = waiters.firstIndex(where: { $0.token == token }) else { return }
+        let waiter = waiters.remove(at: index)
+        if waiters.isEmpty {
+            exitCodeWaiters.removeValue(forKey: id)
+        } else {
+            exitCodeWaiters[id] = waiters
+        }
+        waiter.timer.cancel()
+        waiter.continuation.resume(returning: outcome)
     }
 }
 
@@ -769,7 +877,7 @@ struct ExecRoute: RouteCollection {
                                 // the client's GET /exec/{id}/json a provisional -1, but keep the
                                 // process registered (resize/kill) and emit no exec_die until the
                                 // exit is observed and recordExit runs.
-                                await ExecManager.shared.setExitCode(id: execId, code: -1)
+                                await ExecManager.shared.setStalled(id: execId)
                             },
                             flush: { await ExecRoute.flushHijackedOutput(channel) },
                             close: { try? await channel.close() }

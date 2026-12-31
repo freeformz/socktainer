@@ -81,6 +81,21 @@ struct RestartPolicyManagerShouldRestartTests {
     }
 }
 
+@Suite("RestartPolicyManager unsupported policies")
+struct RestartPolicyManagerUnsupportedTests {
+    @Test("Every policy that restarts is refused where policies are not enforced", arguments: ["always", "unless-stopped", "on-failure"])
+    func refused(name: String) {
+        let policy = RestartPolicy(Name: name, MaximumRetryCount: nil)
+        #expect(RestartPolicyManager.validatePolicy(policy) == nil)
+        #expect(RestartPolicyManager.validatePolicy(policy, supported: false)?.contains("'\(name)' is not supported") == true)
+    }
+
+    @Test("No policy is still accepted, as the docker CLI always sends one", arguments: ["no", ""])
+    func noneAccepted(name: String) {
+        #expect(RestartPolicyManager.validatePolicy(RestartPolicy(Name: name, MaximumRetryCount: 0), supported: false) == nil)
+    }
+}
+
 @Suite("RestartPolicyManager.nextBackoffMillis")
 struct RestartPolicyManagerBackoffTests {
 
@@ -213,6 +228,29 @@ struct ContainerRestartStateTests {
         await state.reset(id: "c1")
         #expect(await state.currentGeneration(id: "c1") == 2)
         #expect(await state.currentGeneration(id: "c2") == 0)
+    }
+
+    @Test("a launch counts what its reason says, and only an automatic one can be stale")
+    func launchAttempts() async {
+        let state = ContainerRestartState()
+        #expect(await state.beginLaunch(id: "c1", reason: .user) == 0)
+        let run = await state.newRun(id: "c1")
+        #expect(await state.beginLaunch(id: "c1", reason: .restartPolicy(after: run)) == 1)
+        #expect(await state.isCurrent(id: "c1", generation: run), "until it launched")
+        let restarted = await state.newRun(id: "c1")
+        #expect(await state.beginLaunch(id: "c1", reason: .restartPolicy(after: run)) == nil, "a stale observer restarts nothing")
+        #expect(await state.count(id: "c1") == 1)
+        #expect(await state.beginLaunch(id: "c1", reason: .recovery(after: restarted, attempts: 4)) == 4)
+        #expect(await state.count(id: "c1") == 4)
+    }
+
+    @Test("an explicit stop supersedes automatic starts, not a user's", arguments: [true, false])
+    func stopSupersedesAutomaticStarts(recovery: Bool) async {
+        let state = ContainerRestartState()
+        await state.markExplicitlyStopped(id: "c1")
+        #expect(await state.beginLaunch(id: "c1", reason: recovery ? .recovery(after: 0, attempts: 1) : .restartPolicy(after: 0)) == nil)
+        #expect(await state.beginLaunch(id: "c1", reason: .user) == 0)
+        #expect(await !state.consumeExplicitlyStopped(id: "c1"))
     }
 
     @Test("count reports the current attempt tally without mutating it")

@@ -74,7 +74,7 @@ struct RestartPolicyOverrideStoreTests {
         try await reloaded.configure(storageDirectory: directory)
         #expect(await reloaded.lifecycle(id: "instance") == RestartLifecycleRecord(hasStarted: true, manuallyStopped: true, pendingAction: .stop))
         // The same preservation holds for an automatic restart.
-        try await reloaded.recordRestarted(id: "instance", attempt: 2)
+        try await reloaded.recordStarted(id: "instance", attempts: 2)
         #expect(await reloaded.lifecycle(id: "instance")?.manuallyStopped == true)
         #expect(await reloaded.lifecycle(id: "instance")?.restartAttempts == 2)
     }
@@ -193,7 +193,7 @@ struct RestartPolicyOverrideStoreTests {
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
         try await store.recordStarted(id: "instance")
-        try await store.recordRestarted(id: "instance", attempt: 2)
+        try await store.recordStarted(id: "instance", attempts: 2)
         let reloaded = RestartPolicyOverrideStore()
         try await reloaded.configure(storageDirectory: directory)
         #expect(await reloaded.lifecycle(id: "instance")?.restartAttempts == 2)
@@ -211,7 +211,7 @@ struct RestartPolicyOverrideStoreTests {
         let store = RestartPolicyOverrideStore()
         try await store.configure(storageDirectory: directory)
         try await store.recordStarted(id: "instance")
-        try await store.recordRestarted(id: "instance", attempt: 2)
+        try await store.recordStarted(id: "instance", attempts: 2)
         // The intent precedes the runtime call: a start that fails — or a daemon
         // that dies mid-start — must not erase the budget previous runs earned.
         try await store.recordStartIntent(id: "instance")
@@ -373,6 +373,21 @@ struct RestartPolicyOverrideStoreTests {
         let afterStart = RestartPolicyOverrideStore()
         try await afterStart.configure(storageDirectory: directory)
         #expect(await afterStart.lifecycle(id: "instance")?.lastExitCode == nil)
+    }
+
+    @Test("Overrides found on disk are ignored where policies are not enforced")
+    func overridesIgnoredWithoutEnforcement() async throws {
+        let directory = try makeStorageDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let original = RestartPolicyOverrideStore()
+        try await original.configure(storageDirectory: directory)
+        await original.set(id: "instance", policy: RestartPolicy(Name: "always", MaximumRetryCount: nil))
+        try await original.recordStarted(id: "instance")
+
+        let store = RestartPolicyOverrideStore()
+        try await store.configure(storageDirectory: directory, enforcesPolicies: false)
+        #expect(await store.get(id: "instance") == nil)
+        #expect(await store.lifecycle(id: "instance")?.hasStarted == true)
     }
 
     @Test("Observing a running instance clears the previous run's exit code")

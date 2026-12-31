@@ -264,8 +264,8 @@ extension BuildRoute {
     /// The builder's configuration for a build. It is never quiet, whatever the request's
     /// `q`: in quiet mode apple/container's `BuildStdio` drops the builder's output without
     /// answering it, and the builder waits for that answer, so any build that produces
-    /// output (a `RUN` step) hangs (apple/container#2387). The builder's output goes to the
-    /// daemon's stderr either way (no terminal), never to the client.
+    /// output (a `RUN` step) hangs (apple/container#2387). The builder writes its output to
+    /// `terminal`, or to the daemon's stderr without one.
     static func buildConfig(
         buildID: String,
         buildArgs: [String],
@@ -274,6 +274,7 @@ extension BuildRoute {
         labels: [String],
         noCache: Bool,
         platforms: [Platform],
+        terminal: ContainerizationOS.Terminal? = nil,
         tag: String,
         target: String,
         exports: [Builder.BuildExport],
@@ -295,7 +296,7 @@ extension BuildRoute {
             labels: labels,
             noCache: noCache,
             platforms: platforms,
-            terminal: nil,  // No terminal for API
+            terminal: terminal,
             tags: [tag],
             target: target,
             quiet: false,
@@ -305,6 +306,11 @@ extension BuildRoute {
             pull: pull,
             containerSystemConfig: systemConfig
         )
+    }
+
+    /// A build step failure reported by BuildKit, surfaced verbatim to the client.
+    struct BuildFailure: LocalizedError {
+        let errorDescription: String?
     }
 
     static func errorMessage(for error: Error) -> String {
@@ -317,50 +323,6 @@ extension BuildRoute {
         return "\(error)"
     }
 
-    /// The build's target platform: the `platform` query value, or the host's Linux platform when it is empty.
-    /// A value that does not parse is the client's error, so it is a 400, matching moby.
-    static func requestedPlatform(_ platform: String) throws -> Platform {
-        guard !platform.isEmpty else {
-            return try Platform(from: "linux/\(Arch.hostArchitecture().rawValue)")
-        }
-        do {
-            return try platformOrThrow(expandingLoneComponent(platform))
-        } catch let abort as Abort {
-            throw abort
-        } catch {
-            throw Abort(.badRequest, reason: "invalid platform \"\(platform)\": \(errorMessage(for: error))")
-        }
-    }
-
-    /// moby parses the build platform with containerd's `platforms.Parse`, which accepts a lone OS or architecture and
-    /// fills in the other half from the daemon: `amd64` is `linux/amd64`, `linux` is Linux on the host architecture.
-    /// `Platform(from:)` needs both halves, so expand a lone component first; anything else is left for it to reject.
-    static func expandingLoneComponent(_ platform: String) -> String {
-        let value = platform.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !value.contains("/"), !value.hasPrefix("{") else { return platform }
-        if loneOperatingSystems.contains(value) {
-            return "\(value)/\(Arch.hostArchitecture().rawValue)"
-        }
-        // containerd's `normalizeArch` makes `armel` arm/v6, where `Platform(from:)` would make it arm/v7.
-        if value == "armel" {
-            return "linux/arm/v6"
-        }
-        if loneArchitectures.contains(value) {
-            return "linux/\(value)"
-        }
-        return platform
-    }
-
-    /// The operating systems `Platform(from:)` accepts.
-    private static let loneOperatingSystems: Set<String> = ["linux", "windows", "darwin"]
-
-    /// containerd's known architectures (`isKnownArch`) and the aliases its `normalizeArch` maps onto them.
-    private static let loneArchitectures: Set<String> = [
-        "386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "ppc64", "ppc64le", "loong64", "mips", "mipsle",
-        "mips64", "mips64le", "mips64p32", "mips64p32le", "ppc", "riscv", "riscv64", "s390", "s390x", "sparc", "sparc64",
-        "wasm", "i386", "x86_64", "x86-64", "aarch64", "armhf", "armel",
-    ]
-
     static func handler(client: ClientContainerProtocol, builderClient: ClientBuilderProtocol, systemConfig: ContainerSystemConfig) -> @Sendable (Request) async throws -> Response
     {
         { req in
@@ -372,7 +334,6 @@ extension BuildRoute {
             if query.nocache == nil { query.nocache = false }
             if query.rm == nil { query.rm = true }
             if query.forcerm == nil { query.forcerm = false }
-            if query.platform == nil { query.platform = "" }
             if query.target == nil { query.target = "" }
             if query.outputs == nil { query.outputs = "" }
             if query.version == nil { query.version = "1" }
@@ -385,7 +346,7 @@ extension BuildRoute {
             let noCache = query.nocache!
             let pull = query.pull.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
             let target = query.target!
-            let platform = try BuildRoute.requestedPlatform(query.platform!)
+            let platform = try requestedPlatformOrHost(query.platform)
             let memory = query.memory ?? 2_048_000_000  // 2GB default
 
             do {
@@ -586,6 +547,29 @@ extension BuildRoute {
             return exp
         }
 
+        // BuildKit output is only redirectable through a Terminal; wrap a pipe so
+        // the progress and failure reason reach the client instead of our stderr.
+        // A quiet build is wired the same way: `sendStreamMessage` drops its lines.
+        guard let outputPipe = ProcessPipe.make() else {
+            throw ContainerizationError(.internalError, message: "Failed to create build output pipe")
+        }
+        let terminal: ContainerizationOS.Terminal
+        do {
+            terminal = try Terminal(descriptor: outputPipe.write.fileDescriptor, setInitState: false)
+        } catch {
+            try? outputPipe.write.close()
+            try? outputPipe.read.close()
+            throw error
+        }
+        let outputReader = Task.detached {
+            var collector = BuildOutputCollector()
+            while case let data = outputPipe.read.availableData, !data.isEmpty {
+                collector.ingest(data).forEach(sendStreamMessage)
+            }
+            collector.finish().forEach(sendStreamMessage)
+            return collector
+        }
+
         let config = buildConfig(
             buildID: buildID,
             buildArgs: buildArgs,
@@ -594,6 +578,7 @@ extension BuildRoute {
             labels: labels,
             noCache: noCache,
             platforms: [platform],
+            terminal: terminal,
             tag: buildName,
             target: target,
             exports: exports,
@@ -603,8 +588,22 @@ extension BuildRoute {
 
         sendStreamMessage(" ---> Starting build process")
 
-        // Run build directly without output capture
-        try await builder.build(config)
+        var buildError: Error?
+        do {
+            try await builder.build(config)
+        } catch {
+            buildError = error
+        }
+        try? outputPipe.write.close()
+        let collector = await outputReader.value
+        try? outputPipe.read.close()
+        if let buildError {
+            if let reason = collector.failureReason {
+                logger.debug("BuildRoute: builder error \(buildError)")
+                throw BuildFailure(errorDescription: reason)
+            }
+            throw buildError
+        }
 
         sendStreamMessage(" ---> Build process completed")
 

@@ -16,20 +16,58 @@ enum VolumeCopyUp {
 
     static let fileCopyBufferSize = 1 << 20
 
+    static let rootfsReaders = FileReaderCache<EXT4.EXT4Reader>(capacity: 4, idleTimeout: .seconds(300)) { path in
+        try EXT4.EXT4Reader(blockDevice: FilePath(path))
+    }
+
     static func ext4FileContents(_ reader: EXT4.EXT4Reader, _ path: FilePath, _ size: UInt64) -> any ReadableStream {
         EXT4FileStream(reader: reader, path: path, size: size)
     }
 
+    static let copyUpQueueLabel = "socktainer.volume-copyup"
+
+    static let maxConcurrentCopyUps = max(2, ProcessInfo.processInfo.activeProcessorCount)
+
+    static let copyUpQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.underlyingQueue = DispatchQueue(label: copyUpQueueLabel, attributes: .concurrent)
+        queue.maxConcurrentOperationCount = maxConcurrentCopyUps
+        return queue
+    }()
+
+    static func run<Result: Sendable>(
+        on queue: OperationQueue = copyUpQueue, _ work: @escaping @Sendable () -> Result
+    ) async -> Result {
+        await withCheckedContinuation { continuation in
+            queue.addOperation { continuation.resume(returning: work()) }
+        }
+    }
+
     /// True when the volume holds nothing but what a freshly formatted EXT4 image
     /// always carries. Copy-up applies to empty volumes only: Docker leaves a
-    /// volume that already has contents alone.
+    /// volume that already has contents alone. Files `e2fsck` recovered into
+    /// `/lost+found` are contents too.
     static func isEmpty(volumeImagePath: String) -> Bool {
         guard let reader = try? EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)),
             let entries = try? reader.listDirectory(FilePath("/"))
         else {
             return false
         }
-        return entries.allSatisfy { $0 == "." || $0 == ".." || $0 == "lost+found" }
+        return entries.isEmpty || isFreshlyFormatted(reader, entries: entries)
+    }
+
+    /// True when the volume holds only the empty `/lost+found` it was created with.
+    static func isFreshlyFormatted(volumeImagePath: String) -> Bool {
+        guard let reader = try? EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)),
+            let entries = try? reader.listDirectory(FilePath("/"))
+        else {
+            return false
+        }
+        return isFreshlyFormatted(reader, entries: entries)
+    }
+
+    private static func isFreshlyFormatted(_ reader: EXT4.EXT4Reader, entries: [String]) -> Bool {
+        entries == ["lost+found"] && (try? reader.listDirectory(FilePath("/lost+found")))?.isEmpty == true
     }
 
     /// Where the image's filesystem lives for a container that has been created
@@ -55,7 +93,7 @@ enum VolumeCopyUp {
         return FileManager.default.fileExists(atPath: source.path) ? source : nil
     }
 
-    /// Rebuilds the volume image so its root carries what the image holds at
+    /// Rebuilds an empty volume image so its root carries what the image holds at
     /// `sourcePath`. Runs even when the image has nothing there, because the
     /// rebuild is also what drops `/lost+found` — a Docker volume never has one,
     /// and Postgres refuses a data directory that does.
@@ -64,9 +102,37 @@ enum VolumeCopyUp {
         fromRootfs rootfsPath: String,
         sourcePath: String,
         logger: Logger,
+        readers: FileReaderCache<EXT4.EXT4Reader> = rootfsReaders,
         fileContents: FileContents = ext4FileContents
     ) throws {
-        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath))
+        let emptyVolume = try FileIdentity(path: volumeImagePath)
+        guard isEmpty(volumeImagePath: volumeImagePath) else { return }
+        try readers.withReader(at: rootfsPath) { reader in
+            let changedWhileWaiting = try FileIdentity(path: volumeImagePath) != emptyVolume
+            guard !changedWhileWaiting else {
+                logger.info("[volume-copyup] \(volumeImagePath) was set up by another container; left as it is")
+                return
+            }
+            try populate(
+                volumeImagePath: volumeImagePath, from: reader, sourcePath: sourcePath,
+                fileContents: fileContents, logger: logger)
+        }
+    }
+
+    /// Rebuilds a new volume from its own empty root, which keeps the root's ownership.
+    static func dropLostAndFound(volumeImagePath: String, logger: Logger) throws {
+        try populate(
+            volumeImagePath: volumeImagePath, from: EXT4.EXT4Reader(blockDevice: FilePath(volumeImagePath)),
+            sourcePath: "/", fileContents: ext4FileContents, logger: logger)
+    }
+
+    private static func populate(
+        volumeImagePath: String,
+        from reader: EXT4.EXT4Reader,
+        sourcePath: String,
+        fileContents: FileContents,
+        logger: Logger
+    ) throws {
         let source = FilePath(sourcePath.hasPrefix("/") ? sourcePath : "/\(sourcePath)")
 
         var rootInode: EXT4.Inode?

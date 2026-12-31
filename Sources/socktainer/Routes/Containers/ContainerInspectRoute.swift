@@ -103,6 +103,10 @@ extension ContainerInspectRoute {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
 
+            // The execs created through this API and not exited yet, which clients
+            // look up one by one with GET /exec/{id}/json.
+            let execIDs = await ExecManager.shared.unexitedIds(forContainerHexId: DockerContainerID.hexId(for: container))
+
             // uniquingKeysWith rather than uniqueKeysWithValues: one container port published on several host ports
             // (`-p 27017:27017 -p 27018:27017`) repeats the key, and a duplicate would trap and take down the daemon.
             let exposedPorts = Dictionary(
@@ -145,7 +149,7 @@ extension ContainerInspectRoute {
                 Volumes: nil,  // Could be derived from mounts if needed
                 WorkingDir: container.configuration.initProcess.workingDirectory.isEmpty ? nil : container.configuration.initProcess.workingDirectory,
                 Entrypoint: [container.configuration.initProcess.executable],
-                NetworkDisabled: container.configuration.networks.isEmpty,
+                NetworkDisabled: false,  // moby's own setting, not `--network none`
                 MacAddress: nil,  // no mechanism to derive this value
                 OnBuild: nil,  // no mechanism to derive this value
                 Labels: {
@@ -199,6 +203,7 @@ extension ContainerInspectRoute {
             // does not carry it. Docker reports false for a container created without it.
             let autoRemove = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
             let hostConfig = HostConfig(
+                networkMode: container.hasNoNetwork ? NetworkClient.noNetworkName : nil,
                 restartPolicy: restartPolicy,
                 portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
                 autoRemove: autoRemove,
@@ -228,7 +233,7 @@ extension ContainerInspectRoute {
 
             // Recorded when the init process exits; absent for a container that never ran
             // under this daemon, which Docker reports as 0.
-            let exitCode = container.status == .stopped ? Int(await ContainerExitCodeStore.shared.get(id: container.id) ?? 0) : 0
+            let exitCode = container.status == .stopped ? Int(await ContainerExitCodeStore.shared.lastCode(id: container.id) ?? 0) : 0
 
             let containerState: ContainerState = ContainerState(
                 Status: isPendingRestart ? "restarting" : container.mobyState,
@@ -268,7 +273,8 @@ extension ContainerInspectRoute {
                 MountLabel: "",
                 ProcessLabel: "",
                 AppArmorProfile: "",
-                ExecIDs: nil,
+                // Left out when there is none, as before.
+                ExecIDs: execIDs.isEmpty ? nil : execIDs,
                 HostConfig: hostConfig,
                 GraphDriver: ContainerDriverData(Name: "", Data: [:]),
                 SizeRw: nil,

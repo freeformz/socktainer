@@ -316,6 +316,38 @@ struct StopSignalValidationTests {
     }
 }
 
+@Suite("ContainerCreateRoute — platform query")
+struct ContainerCreatePlatformQueryTests {
+
+    @Test("A malformed platform is a 400, not a 500")
+    func malformedPlatformReturns400() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?platform=bogus",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Image":"whatever:latest"}"#)
+            ) { res async in
+                #expect(res.status == .badRequest)
+                #expect(res.body.string.contains("invalid platform"))
+            }
+        }
+    }
+
+    @Test("A lone architecture is accepted, failing later only at the image check")
+    func loneArchitectureIsAccepted() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?platform=amd64",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Image":"socktainer-nonexistent-test-image:missing"}"#)
+            ) { res async in
+                expectReachedImageStage(res)
+                #expect(!res.body.string.contains("unknown OS"))
+            }
+        }
+    }
+}
+
 @Suite("ContainerCreateRoute.shmSizeBytes")
 struct ShmSizeBytesTests {
 
@@ -1105,6 +1137,42 @@ struct ContainerCreateAnonymousMountTests {
     func anonymousVolumeReadOnly() throws {
         let v = try ContainerCreateRoute.anonymousVolume(for: mount(target: "/data", readOnly: true))
         #expect(v.options == ["ro"])
+    }
+
+    @Test("NoCopy of a volume mount becomes the nocopy option", arguments: [true, false])
+    func volumeOptionsNoCopy(noCopy: Bool) throws {
+        let json = #"{"Type":"volume","Target":"/data","ReadOnly":true,"VolumeOptions":{"NoCopy":\#(noCopy)}}"#
+        let mount = try JSONDecoder().decode(Mount.self, from: Data(json.utf8))
+        let expected = noCopy ? ["ro", "nocopy"] : ["ro"]
+        #expect(ContainerCreateRoute.volumeOptions(for: mount) == expected)
+        #expect(try ContainerCreateRoute.anonymousVolume(for: mount).options == expected)
+
+        let hostPath = json.replacingOccurrences(of: #""Target""#, with: #""Source":"/src","Target""#)
+        #expect(try ContainerCreateRoute.volumeOptions(for: JSONDecoder().decode(Mount.self, from: Data(hostPath.utf8))) == ["ro"])
+    }
+
+    @Test("nocopy is refused on a host path, as in moby")
+    func noCopyBind() {
+        #expect(
+            ContainerCreateRoute.noCopyBindError("/src:/data:ro,nocopy")
+                == "invalid volume specification: '/src:/data:ro,nocopy': invalid mount config for type \"bind\": field VolumeOptions must not be specified")
+        for valid in ["/src:/data", "/src:/data:ro", "/nocopy:/nocopy", "data:/data:nocopy"] {
+            #expect(ContainerCreateRoute.noCopyBindError(valid) == nil)
+        }
+    }
+
+    @Test("nocopy is refused on a relayed docker.sock bind too")
+    func noCopySocketBind() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?name=nocopy-sock",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(
+                    string: #"{"Image":"whatever:latest","HostConfig":{"Binds":["/var/run/docker.sock:/var/run/docker.sock:nocopy"]}}"#)
+            ) { res async in
+                #expect(res.status == .badRequest)
+            }
+        }
     }
 
     @Test("a relative anonymous mount target is rejected")

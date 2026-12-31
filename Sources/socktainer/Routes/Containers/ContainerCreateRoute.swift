@@ -3,6 +3,7 @@ import ContainerNetworkClient
 import ContainerPersistence
 import ContainerResource
 import Containerization
+import ContainerizationEXT4
 import ContainerizationError
 import ContainerizationExtras
 import Foundation
@@ -81,9 +82,6 @@ extension ContainerCreateRoute {
 
             let containerName = query.name
 
-            // use platform "" if not provided
-            let containerPlatform = (query.platform?.isEmpty == false) ? query.platform! : "linux/\(Arch.hostArchitecture().rawValue)"
-
             // `collect()` with no max silently caps at Vapor's 1<<14 (16 KB)
             // default — `defaultMaxBodySize` is only consulted by Vapor's
             // registered-route collection, which the RegexRouter bypasses. A
@@ -138,6 +136,9 @@ extension ContainerCreateRoute {
 
             var dockerSockCandidates: [(source: String, target: String)] = []
             for bind in body.HostConfig?.Binds ?? [] {
+                if let invalid = ContainerCreateRoute.noCopyBindError(bind) {
+                    throw Abort(.badRequest, reason: invalid)
+                }
                 if let components = DockerSocketRelay.bindComponents(bind) {
                     dockerSockCandidates.append(components)
                 }
@@ -162,7 +163,9 @@ extension ContainerCreateRoute {
                 req.logger.info("[docker-sock] relaying \(dockerSockRelay.guestPath) → socktainer's own API")
             }
 
-            if let restartPolicyError = RestartPolicyManager.validate(hostConfig: body.HostConfig) {
+            if let restartPolicyError = RestartPolicyManager.validate(
+                hostConfig: body.HostConfig, supported: req.application.enforcesRestartPolicies)
+            {
                 throw Abort(.badRequest, reason: restartPolicyError)
             }
 
@@ -172,8 +175,7 @@ extension ContainerCreateRoute {
                 throw Abort(.badRequest, reason: "invalid container name: \(id)")
             }
 
-            // Validate the requested platform only if provided
-            var requestedPlatform = try Platform(from: containerPlatform)
+            var requestedPlatform = try requestedPlatformOrHost(query.platform)
 
             let localImage: ClientImage
             do {
@@ -243,10 +245,11 @@ extension ContainerCreateRoute {
             var finalEnv = mergedEnv
             let envNetworkKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
             let isHostMode = body.HostConfig?.NetworkMode == "host"
+            let requestedNetworks = Self.requestedNetworks(body.NetworkingConfig, networkMode: body.HostConfig?.NetworkMode)
             // Compute once; both rewrite blocks share the same named-network context.
             let namedNet = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: envNetworkKeys,
-                networkMode: body.HostConfig?.NetworkMode
+                networkMode: requestedNetworks.isEmpty ? nil : body.HostConfig?.NetworkMode
             )
             if ContainerCreateRoute.shouldRewriteLoopback(labels: body.Labels),
                 let firstNet = namedNet,
@@ -284,8 +287,9 @@ extension ContainerCreateRoute {
 
             let publishedPorts: [PublishPort]
             do {
-                var portBindings = body.HostConfig?.PortBindings ?? [:]
-                if body.HostConfig?.PublishAllPorts == true {
+                // Without a network there is nothing to publish; moby drops the ports too.
+                var portBindings = requestedNetworks.isEmpty ? [:] : body.HostConfig?.PortBindings ?? [:]
+                if body.HostConfig?.PublishAllPorts == true, !requestedNetworks.isEmpty {
                     portBindings = publishAllPortBindings(
                         bindings: portBindings,
                         exposed: Array((rawImageConfig?.ExposedPorts ?? [:]).keys) + Array((body.ExposedPorts ?? [:]).keys)
@@ -395,53 +399,15 @@ extension ContainerCreateRoute {
             }
 
             // Handle networking configuration from request
-            if let networkingConfig = body.NetworkingConfig,
-                let endpointsConfig = networkingConfig.EndpointsConfig,
-                !endpointsConfig.isEmpty
-            {
-                // Use networking config from request if provided
-                containerConfiguration.networks = endpointsConfig.map { (networkName, settings) in
-                    let options = attachmentOptions(networkName, settings.Aliases ?? [])
-                    return AttachmentConfiguration(network: networkName, options: options)
-                }
-            } else if let networkingConfig = body.NetworkingConfig,
-                let networks = networkingConfig.Networks,
-                !networks.isEmpty
-            {
-                // Fallback to Networks field for backward compatibility
-                containerConfiguration.networks = networks.map { (networkName, settings) in
-                    let options = attachmentOptions(networkName, settings.Aliases ?? [])
-                    return AttachmentConfiguration(network: networkName, options: options)
-                }
-            } else if let hostConfig = body.HostConfig,
-                let networkMode = hostConfig.NetworkMode,
-                !networkMode.isEmpty
-            {
-                // Apple Container is VM-based and does not support Linux-only network modes.
-                // "host" and "none" have no equivalent; "bridge" is Docker's default bridge
-                // which maps to Apple Container's "default". All three are silently remapped
-                // to "default" so containers start instead of failing with "no network for id".
-                let resolvedMode: String
-                switch networkMode {
-                case "host", "none", "bridge":
-                    // Apple Container is VM-based: host/none/bridge have no equivalent.
-                    // All remap to "default". host-mode containers rely on fast DNS failure
-                    // (127.0.0.1 nameserver, see below) to avoid hanging on package downloads.
-                    if networkMode != "bridge" {
-                        req.logger.warning(
-                            "network_mode '\(networkMode)' is not supported by Apple Container — remapping to 'default'"
-                        )
-                    }
-                    resolvedMode = "default"
-                default:
-                    resolvedMode = networkMode
-                }
-                containerConfiguration.networks = [
-                    AttachmentConfiguration(network: resolvedMode, options: attachmentOptions(resolvedMode, []))
-                ]
-            } else {
-                // Fall back to default network if no networking config provided
-                containerConfiguration.networks = [AttachmentConfiguration(network: "default", options: attachmentOptions("default", []))]
+            if isHostMode, requestedNetworks.map(\.name) == ["default"] {
+                req.logger.warning("network_mode 'host' is not supported by Apple Container — remapping to 'default'")
+            }
+            containerConfiguration.networks = requestedNetworks.map { network in
+                AttachmentConfiguration(network: network.name, options: attachmentOptions(network.name, network.aliases))
+            }
+            if requestedNetworks.isEmpty, let message = Self.ignoredHostnameWarning(requested: body.Hostname, id: id) {
+                createWarnings.append(message)
+                req.logger.warning("\(message)")
             }
             if dropsSharedNames,
                 containerConfiguration.networks.contains(where: { !NetworkAliasDNS.isReservedNetwork($0.network) })
@@ -550,7 +516,7 @@ extension ContainerCreateRoute {
             )
             let firstNamedNetwork = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: endpointsKeys,
-                networkMode: body.HostConfig?.NetworkMode
+                networkMode: requestedNetworks.isEmpty ? nil : body.HostConfig?.NetworkMode
             )
             if isHostMode {
                 // host-mode containers get loopback (127.0.0.1) as their only nameserver.
@@ -606,7 +572,7 @@ extension ContainerCreateRoute {
             var resolvedMounts: [Filesystem] = []
             // Named volumes worth a copy-up, collected here and populated once the
             // container exists: the image's contents are only reachable from it.
-            var copyUpCandidates: [(source: String, destination: String)] = []
+            var copyUpCandidates: [CopyUpCandidate] = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
@@ -662,11 +628,9 @@ extension ContainerCreateRoute {
                 let namedVolumeMounts = volumeMounts.filter { !$0.Source.isEmpty }
                 if !namedVolumeMounts.isEmpty {
                     let volumeStrings = namedVolumeMounts.map { mount in
-                        var volumeString = "\(mount.Source):\(mount.Target)"
-                        if mount.ReadOnly == true {
-                            volumeString += ":ro"
-                        }
-                        return volumeString
+                        let options = ContainerCreateRoute.volumeOptions(for: mount)
+                        let volumeString = "\(mount.Source):\(mount.Target)"
+                        return options.isEmpty ? volumeString : volumeString + ":" + options.joined(separator: ",")
                     }
                     let volumeMountsOrFs = try Parser.volumes(volumeStrings)
                     mountsOrFs.append(contentsOf: volumeMountsOrFs)
@@ -755,42 +719,33 @@ extension ContainerCreateRoute {
                             createdAnonymousVolumes.append(volume.name)
                         }
 
-                        // Strip /lost+found when PGDATA is set (any value) — that
-                        // reliably signals a Postgres container, and named volumes are
-                        // always mounted at their root so /lost+found is always reachable.
-                        // An empty volume is rebuilt by the copy-up below, which drops
-                        // /lost+found as part of it; reformatting here would be undone.
-                        if VolumeImageCleaner.isPostgresDataVolume(mergedEnv: mergedEnv),
-                            volume.format == "ext4",
-                            VolumeImageCleaner.isEnabled(labels: volume.labels),
-                            !VolumeCopyUp.isEmpty(volumeImagePath: volume.source)
-                        {
-                            VolumeImageCleaner.removeLostFound(imagePath: volume.source, logger: req.logger)
-                        }
-
                         // Per-volume sync label wins; fall back to global --volume-sync (default: nosync).
                         let syncMode =
                             volume.labels[Filesystem.SyncMode.socktainerLabel]
                             .flatMap { Filesystem.SyncMode(rawString: $0) }
                             ?? req.application.storage[VolumeSyncModeKey.self]
                             ?? .nosync
+                        let copyData = !parsed.options.contains(noCopyOption)
                         let volumeMount = Filesystem.volume(
                             name: parsed.name,
                             format: volume.format,
                             source: volume.source,
                             destination: parsed.destination,
-                            options: parsed.options,
+                            // Not a mount option: the guest would refuse to mount the volume.
+                            options: parsed.options.filter { $0 != noCopyOption },
                             sync: syncMode
                         )
                         if volume.format == "ext4" {
-                            copyUpCandidates.append((source: volume.source, destination: parsed.destination))
+                            copyUpCandidates.append((source: volume.source, destination: parsed.destination, copyData: copyData))
                         }
                         resolvedMounts.append(volumeMount)
                     }
                 }
 
                 if let dockerSockRelay {
-                    if let controlSocketPath = DockerSocketRelay.controlSocketPath(homeDirectory: ProcessInfo.processInfo.environment["HOME"]) {
+                    if let controlSocketPath = DockerSocketRelay.controlSocketPath(
+                        bound: req.application.controlSocketPath, homeDirectory: ProcessInfo.processInfo.environment["HOME"])
+                    {
                         resolvedMounts.append(.virtiofs(source: controlSocketPath, destination: dockerSockRelay.guestPath, options: []))
                     } else {
                         req.logger.warning("[docker-sock] relay requested for \(dockerSockRelay.guestPath) but $HOME is unavailable — mount skipped")
@@ -846,11 +801,18 @@ extension ContainerCreateRoute {
 
                 do {
                     let containerClient = ContainerClient()
+                    let needsCopyUp = !copyUpCandidates.isEmpty
+                    let containerId = containerConfiguration.id
+                    // Registered before the container exists, so a start by name cannot slip in first.
+                    if needsCopyUp { PendingCopyUps.shared.begin(containerId: containerId) }
+                    defer { if needsCopyUp { PendingCopyUps.shared.finish(containerId: containerId) } }
                     // Recorded before the container exists: recording afterwards turns a
                     // creation that happened into a reported failure, and the retry then
                     // collides with the name.
                     let claim = try await PreStartInjectionStore.shared.claimCreateOptions(
-                        containerId: containerConfiguration.id, autoRemove: options.autoRemove)
+                        containerId: containerConfiguration.id,
+                        hexId: DockerContainerID.hexId(creating: containerConfiguration),
+                        autoRemove: options.autoRemove)
                     do {
                         // Generated last, inside this cleanup scope, so no earlier failure can strand it.
                         if !extraHosts.isEmpty,
@@ -874,7 +836,7 @@ extension ContainerCreateRoute {
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
-                    ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
+                    await ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
                 } catch {
                     req.logger.error("Failed to create container: \(error)")
                     // Docker Engine answers a duplicate name with 409 Conflict. Clients such as Testcontainers
@@ -918,6 +880,31 @@ extension ContainerCreateRoute {
             let httpResponse = try await createResponse.encodeResponse(for: req)
             httpResponse.status = .created
             return httpResponse
+        }
+    }
+
+    /// The create warning for a hostname requested without a network: Apple Container keeps
+    /// the hostname in the network attachment.
+    static func ignoredHostnameWarning(requested: String?, id: String) -> String? {
+        guard let requested, !requested.isEmpty else { return nil }
+        return "hostname \(requested) is ignored without a network; the container's hostname is \(ContainerNameUtility.guestHostname(id))"
+    }
+
+    /// The networks a create request attaches the container to; empty for `--network none`.
+    /// Endpoints win over the mode, as in moby.
+    static func requestedNetworks(_ config: ContainerNetworkSettings?, networkMode: String?) -> [(name: String, aliases: [String])] {
+        // Networks is the older field, kept for backward compatibility.
+        if let endpoints = [config?.EndpointsConfig, config?.Networks].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+            return endpoints.filter { $0.key != NetworkClient.noNetworkName }.map { (name: $0.key, aliases: $0.value.Aliases ?? []) }
+        }
+        switch networkMode {
+        case NetworkClient.noNetworkName: return []
+        // Apple Container is VM-based: "host" has no equivalent, and "bridge" is Docker's default
+        // bridge, Apple Container's "default". Both map to "default" so containers start instead of
+        // failing with "no network for id". host-mode containers rely on fast DNS failure
+        // (127.0.0.1 nameserver) to avoid hanging on package downloads.
+        case nil, "", "host", "bridge": return [(name: "default", aliases: [])]
+        case let mode?: return [(name: mode, aliases: [])]
         }
     }
 
@@ -1179,35 +1166,71 @@ extension ContainerCreateRoute {
         }
     }
 
+    typealias CopyUpCandidate = (source: String, destination: String, copyData: Bool)
+
     /// Docker's copy-up: an empty named volume mounted over a path the image
     /// populates takes that path's contents, ownership and permissions. Runs once
     /// the container exists, which is when the image's filesystem can be read, and
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
+    /// A volume that another container may have attached is skipped.
     static func populateEmptyVolumes(
-        _ candidates: [(source: String, destination: String)],
+        _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
-        logger: Logger
-    ) {
-        guard !candidates.isEmpty else { return }
-        let appSupport = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container")
-        guard
-            let rootfs = VolumeCopyUp.imageFilesystem(
-                containerId: container.id, appSupportPath: appSupport)
-        else { return }
+        appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
+        logger: Logger,
+        queue: OperationQueue = VolumeCopyUp.copyUpQueue,
+        listContainers: @Sendable () async throws -> [ContainerSnapshot] = { try await ContainerClient().list() },
+        copyUp: @escaping @Sendable ([CopyUpCandidate], URL, Logger) -> Void = { copyUpBlocking($0, fromRootfs: $1, logger: $2) }
+    ) async {
+        let currentRootfs: @Sendable () -> URL? = {
+            VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
+        }
+        guard !candidates.isEmpty, let rootfs = currentRootfs() else { return }
+        for candidate in candidates {
+            // A volume with contents needs neither the wait nor the container list.
+            guard await VolumeCopyUp.run(on: queue, { needsRebuild(candidate.source, copyData: candidate.copyData) }) else { continue }
+            await VolumeImageGate.shared.rebuild(candidate.source, logger: logger, listContainers: listContainers) {
+                await VolumeCopyUp.run(on: queue) {
+                    let wasDeletedOrReplaced = currentRootfs() != rootfs
+                    guard !wasDeletedOrReplaced else { return }
+                    copyUp([candidate], rootfs, logger)
+                }
+            }
+        }
+    }
 
-        for candidate in candidates where VolumeCopyUp.isEmpty(volumeImagePath: candidate.source) {
+    /// Fills the volumes that are still empty: one may have been filled while its copy-up was waiting.
+    static func copyUpBlocking(
+        _ candidates: [CopyUpCandidate],
+        fromRootfs rootfs: URL,
+        logger: Logger,
+        readers: FileReaderCache<EXT4.EXT4Reader> = VolumeCopyUp.rootfsReaders
+    ) {
+        for candidate in candidates {
             do {
-                try VolumeCopyUp.populate(
-                    volumeImagePath: candidate.source,
-                    fromRootfs: rootfs.path,
-                    sourcePath: candidate.destination,
-                    logger: logger
-                )
+                if candidate.copyData {
+                    try VolumeCopyUp.populate(
+                        volumeImagePath: candidate.source,
+                        fromRootfs: rootfs.path,
+                        sourcePath: candidate.destination,
+                        logger: logger,
+                        readers: readers
+                    )
+                } else if VolumeCopyUp.isFreshlyFormatted(volumeImagePath: candidate.source) {
+                    try VolumeCopyUp.dropLostAndFound(volumeImagePath: candidate.source, logger: logger)
+                }
             } catch {
                 logger.warning("[volume-copyup] \(candidate.destination) left empty: \(error)")
             }
         }
+    }
+
+    /// Without copy-up, a rebuild only drops the empty `/lost+found` of a new volume.
+    private static func needsRebuild(_ image: String, copyData: Bool) -> Bool {
+        copyData
+            ? VolumeCopyUp.isEmpty(volumeImagePath: image)
+            : VolumeCopyUp.isFreshlyFormatted(volumeImagePath: image)
     }
 
     static func makeCreateEvent(for container: ContainerSnapshot) -> DockerEvent {
@@ -1264,7 +1287,23 @@ extension ContainerCreateRoute {
         }
         return ParsedVolume(
             name: VolumeStorage.generateAnonymousVolumeName(), destination: mount.Target,
-            options: mount.ReadOnly == true ? ["ro"] : [], isAnonymous: true)
+            options: volumeOptions(for: mount), isAnonymous: true)
+    }
+
+    /// Volume option of `-v name:/path:nocopy` that turns copy-up off.
+    static let noCopyOption = "nocopy"
+
+    static func volumeOptions(for mount: Mount) -> [String] {
+        // A host path as the source is bound, with nothing to copy.
+        let noCopy = mount.VolumeOptions?.NoCopy == true && !mount.Source.contains("/")
+        return (mount.ReadOnly == true ? ["ro"] : []) + (noCopy ? [noCopyOption] : [])
+    }
+
+    /// moby's error for `nocopy` on a `HostConfig.Binds` entry with a host path, or nil if there is none.
+    static func noCopyBindError(_ bind: String) -> String? {
+        let parts = bind.split(separator: ":", omittingEmptySubsequences: false)
+        guard bind.hasPrefix("/"), parts.count == 3, parts[2].split(separator: ",").contains(Substring(noCopyOption)) else { return nil }
+        return "invalid volume specification: '\(bind)': invalid mount config for type \"bind\": field VolumeOptions must not be specified"
     }
 
     enum BindSource: Equatable {

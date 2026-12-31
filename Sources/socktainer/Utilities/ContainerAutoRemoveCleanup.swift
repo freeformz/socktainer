@@ -1,13 +1,24 @@
 import Foundation
 import Logging
 
-/// Performs the full `--rm` cleanup once `ContainerInfoCache.consumeAutoRemove` grants it
+/// Performs the full `--rm` cleanup once an exit observer's `claimForExit` grants it
 /// (or, after a failed start, the persisted create options say `--rm`):
 /// DNS alias unregistration, the `destroy` event, and clearing the cache entry. Shared by the
 /// three paths that observe a `--rm` container's exit directly — start, attach, attach-WS —
 /// since Apple Container reaps `--rm` containers itself and no DELETE ever reaches
 /// `ContainerDeleteRoute`, and by `/start` removing one whose start failed.
 enum ContainerAutoRemoveCleanup {
+    /// Whether an exit observer cleans up after the exit: it takes the `--rm` mark by `markId`,
+    /// unless a failed start holds the recorded `--rm` (`handleFailedStart`), which then does it.
+    static func claimForExit(markId: String, nativeId: String) async -> Bool {
+        guard let hexId = await ContainerInfoCache.shared.consumeAutoRemove(id: markId, nativeId: nativeId) else {
+            return false
+        }
+        return await PreStartInjectionStore.shared.claimAutoRemove(containerId: nativeId, hexId: hexId) != .taken
+    }
+
+    /// `exited`: false when the wait for the exit failed, so the container may still run with
+    /// its staged files mounted; they are kept.
     static func perform(
         hexId: String,
         nativeId: String,
@@ -15,6 +26,7 @@ enum ContainerAutoRemoveCleanup {
         fallbackLabels: [String: String],
         dnsServer: SocktainerDNSServer?,
         broadcaster: EventBroadcaster?,
+        exited: Bool = true,
         removeVolumes: @Sendable ([String]) async -> Void = { names in
             await ContainerAnonymousVolumes.remove(names: names, logger: Logger(label: "socktainer.autoremove"), retries: 30)
         }
@@ -43,6 +55,7 @@ enum ContainerAutoRemoveCleanup {
                     labels: labels
                 ))
         }
+        if exited { try? await PreStartInjectionStore.shared.clear(containerId: nativeId, hexId: hexId) }
         await ContainerInfoCache.shared.remove(id: hexId)
         await RestartPolicyOverrideStore.shared.remove(id: hexId)
         await ExecManager.shared.removeAll(forContainerHexId: hexId)

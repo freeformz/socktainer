@@ -1,6 +1,7 @@
 import ContainerAPIClient
 import ContainerPersistence
 import Containerization
+import ContainerizationError
 import ContainerizationOCI
 import Foundation
 import Logging
@@ -51,6 +52,26 @@ protocol ClientImageProtocol: Sendable {
 extension ClientImageProtocol {
     func list() async throws -> [ClientImage] {
         try await list(includeSystemImages: false)
+    }
+
+    /// The index of a listed image, or nil if the image was deleted since the listing. One that
+    /// is still listed but whose index is missing gets an empty index, so it stays visible.
+    func indexUnlessDeleted(
+        _ image: ClientImage,
+        logger: Logger,
+        readIndex: (ClientImage) async throws -> Index = { try await $0.index() }
+    ) async throws -> Index? {
+        do {
+            return try await readIndex(image)
+        } catch let error as ContainerizationError where error.code == .notFound {
+            let isListed = try await list(includeSystemImages: true).contains {
+                $0.reference == image.reference && $0.digest == image.digest
+            }
+            guard isListed else { return nil }
+            // Also reached for an index that exists but can't be opened.
+            logger.warning("No index for image \(image.reference) (\(image.digest)): \(error)")
+            return Index(manifests: [])
+        }
     }
 
     /// Store-reference → digest map used to shape save/load events like moby's, whose
@@ -228,7 +249,8 @@ struct ClientImageService: ClientImageProtocol {
     static func delete(
         id: String,
         containerSystemConfig: ContainerSystemConfig,
-        imageStore: ImageDeletionStore = LiveImageDeletionStore()
+        imageStore: ImageDeletionStore = LiveImageDeletionStore(),
+        releaseCachedImageReaders: @Sendable () -> Void = { VolumeCopyUp.rootfsReaders.releaseVanishedFiles() }
     ) async throws -> ImageDeletionResult {
         let normalizedRef: String
         let digest: String
@@ -243,7 +265,9 @@ struct ClientImageService: ClientImageProtocol {
         if byID, try await imageStore.refsForDigest(digest).count > 1 {
             throw ClientImageError.conflict(id: id)
         }
-        return try await removeReference(normalizedRef, digest: digest, imageStore: imageStore, assumeLastRefOnListError: true)
+        return try await removeReference(
+            normalizedRef, digest: digest, imageStore: imageStore, releaseCachedImageReaders: releaseCachedImageReaders,
+            assumeLastRefOnListError: true)
     }
 
     /// Deletes the exact store key `prune` evaluated, verifying it still points to `expectedDigest`
@@ -252,19 +276,23 @@ struct ClientImageService: ClientImageProtocol {
     static func deleteExact(
         reference: String,
         expectedDigest: String,
-        imageStore: ImageDeletionStore = LiveImageDeletionStore()
+        imageStore: ImageDeletionStore = LiveImageDeletionStore(),
+        releaseCachedImageReaders: @Sendable () -> Void = { VolumeCopyUp.rootfsReaders.releaseVanishedFiles() }
     ) async throws -> ImageDeletionResult {
         let currentRefs = try await imageStore.refsForDigest(expectedDigest)
         guard currentRefs.contains(reference) else {
             throw ClientImageError.notFound(id: reference)
         }
-        return try await removeReference(reference, digest: expectedDigest, imageStore: imageStore, assumeLastRefOnListError: false)
+        return try await removeReference(
+            reference, digest: expectedDigest, imageStore: imageStore, releaseCachedImageReaders: releaseCachedImageReaders,
+            assumeLastRefOnListError: false)
     }
 
     private static func removeReference(
         _ reference: String,
         digest: String,
         imageStore: ImageDeletionStore,
+        releaseCachedImageReaders: @Sendable () -> Void,
         assumeLastRefOnListError: Bool
     ) async throws -> ImageDeletionResult {
         try await imageStore.delete(reference: reference)
@@ -273,6 +301,7 @@ struct ClientImageService: ClientImageProtocol {
         // Use try? so a GC failure does not fail the delete: the tag is already gone
         // and returning an error here would cause the client to retry a completed operation.
         _ = try? await imageStore.cleanUpOrphanedBlobs()
+        releaseCachedImageReaders()
 
         // Check remaining refs AFTER deletion to avoid a TOCTOU race: two concurrent
         // deletes checking before either delete would both see isLastRef=false and
@@ -776,43 +805,34 @@ struct ClientImageService: ClientImageProtocol {
         return try await exportTarball(resolvedReferences: resolvedRefs, platform: platform, appleContainerAppSupportUrl: appleContainerAppSupportUrl, logger: logger)
     }
 
-    func exportTarball(resolvedReferences: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger) async throws -> URL {
+    /// The caller removes the returned tarball's directory; a failed export removes it itself.
+    func exportTarball(
+        resolvedReferences: [String], platform: Platform?, appleContainerAppSupportUrl: URL, logger: Logger,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) async throws -> URL {
         let imageStore = try SharedImageStore.store(path: appleContainerAppSupportUrl)
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let tempDir = temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var exported = false
+        defer { if !exported { try? FileManager.default.removeItem(at: tempDir) } }
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-
-        let exportPath = tempDir.appendingPathComponent("oci-layout")
-        try FileManager.default.createDirectory(at: exportPath, withIntermediateDirectories: true)
-
-        do {
-            try await imageStore.save(
-                references: resolvedReferences,
-                out: exportPath,
-                platform: platform
-            )
-        } catch {
-            let errorDescription = String(describing: error)
-            logger.error("Failed to export images: \(errorDescription)")
-
-            if errorDescription.contains("notFound") && errorDescription.localizedCaseInsensitiveContains("content with digest") {
-                let detailedMessage =
-                    "Export failed: ContentStore missing blob data. This is a limitation of Apple's Containerization framework. The image metadata exists but the underlying content blobs are not available."
-                logger.error("\(detailedMessage)")
-                throw ClientImageError.notFound(id: detailedMessage)
-            }
-            throw error
-        }
 
         let dockerFormatPath = tempDir.appendingPathComponent("docker-format")
         try FileManager.default.createDirectory(at: dockerFormatPath, withIntermediateDirectories: true)
 
-        let dockerManifests = try await ContainerImageUtility.convertOCIToDockerTar(
-            ociLayoutPath: exportPath,
-            dockerFormatPath: dockerFormatPath,
-            resolvedRefs: resolvedReferences,
-            logger: logger
-        )
+        // Where `ImageStore` keeps its blobs; it doesn't expose them.
+        let content = try LocalContentStore(path: appleContainerAppSupportUrl.appendingPathComponent("content"))
+        var dockerManifests: [[String: Any]] = []
+        for reference in resolvedReferences {
+            let image = try await imageStore.get(reference: reference)
+            let manifests = try await Self.exportStoredManifests(of: image, platform: platform, from: content, to: dockerFormatPath)
+            // moby's errPlatformNotFound, never a tar without the image.
+            guard !manifests.isEmpty else {
+                let wanted = platform.map { "the specified platform (\($0.description))" } ?? "any platform"
+                throw ClientImageError.notFound(id: "image with reference \(reference) was found but does not provide \(wanted)")
+            }
+            dockerManifests += manifests
+        }
 
         let dockerManifestData = try JSONSerialization.data(withJSONObject: dockerManifests, options: [.prettyPrinted])
         try dockerManifestData.write(to: dockerFormatPath.appendingPathComponent("manifest.json"))
@@ -823,7 +843,60 @@ struct ClientImageService: ClientImageProtocol {
 
         logger.info("Successfully exported \(resolvedReferences.count) image(s) to tarball in Docker format")
 
+        exported = true
         return tarballPath
+    }
+
+    /// Copies the image's configs and layers into a docker-archive directory and returns its `manifest.json` entries.
+    /// Skips manifests with missing blobs, as moby does: a pull stores the whole index but one platform's blobs.
+    private static func exportStoredManifests(
+        of image: Containerization.Image, platform: Platform?, from content: LocalContentStore, to directory: URL
+    ) async throws -> [[String: Any]] {
+        guard let index: Index = try await content.get(digest: image.digest) else { return [] }
+
+        var entries: [[String: Any]] = []
+        var hostEntries: [[String: Any]] = []
+        for descriptor in index.manifests where OCILayoutPruner.isManifest(descriptor.mediaType) {
+            var provided = descriptor.platform
+            // The index entry may leave out the platform, or only its variant.
+            var checksConfig = provided == nil
+            if let platform, let listed = provided, listed != platform {
+                guard listed == Platform(arch: platform.architecture, os: platform.os) else { continue }
+                checksConfig = true
+            }
+            guard let manifest: Manifest = try await content.get(digest: descriptor.digest) else { continue }
+            // An image config has the fields of a platform.
+            if checksConfig { provided = try? await content.get(digest: manifest.config.digest) }
+            if let platform, provided != platform { continue }
+
+            let config = "\(hex(manifest.config.digest)).json"
+            let layers = manifest.layers.map { "\(hex($0.digest))/layer.tar" }
+            let blobs = zip([manifest.config] + manifest.layers, [config] + layers)
+
+            var complete = true
+            for (blob, _) in blobs where complete {
+                let stored: Content? = try await content.get(digest: blob.digest)
+                complete = stored != nil
+            }
+            guard complete else { continue }
+
+            for (blob, path) in blobs {
+                let target = directory.appendingPathComponent(path)
+                guard !FileManager.default.fileExists(atPath: target.path) else { continue }
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard try await content.copy(digest: blob.digest, to: target) else {
+                    throw ClientImageError.notFound(id: "content with digest \(blob.digest)")
+                }
+            }
+            let entry: [String: Any] = ["Config": config, "RepoTags": [image.reference], "Layers": layers]
+            if provided == currentPlatform() { hostEntries.append(entry) } else { entries.append(entry) }
+        }
+        // A load keeps the last entry of a tag.
+        return entries + hostEntries
+    }
+
+    private static func hex(_ digest: String) -> String {
+        digest.replacingOccurrences(of: "sha256:", with: "")
     }
 
     /// `docker import`: synthesizes a single-layer OCI image from `tarPath` (the
